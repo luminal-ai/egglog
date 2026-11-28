@@ -1708,12 +1708,15 @@ fn run_rules_impl(
             info.cached_plan = Some(info.query.build_cached_plan(db, &info.desc)?);
         }
     }
+    // Whether a table has no row at or after a timestamp, probed once per
+    // (table, timestamp column, timestamp) for the whole ruleset.
+    let mut deltas = HashMap::<(TableId, ColumnId, Timestamp), bool>::default();
     let mut rsb = db.new_rule_set();
     for rule in rules {
         let info = &mut rule_info[*rule];
         let cached_plan = info.cached_plan.as_ref().unwrap();
         info.query
-            .add_rules_from_cached(&mut rsb, info.last_run_at, cached_plan);
+            .add_rules_from_cached(&mut rsb, info.last_run_at, cached_plan, &mut deltas);
         info.last_run_at = next_ts;
     }
     let ruleset = rsb.build();

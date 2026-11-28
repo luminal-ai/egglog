@@ -776,12 +776,27 @@ impl Query {
     /// implement seminaive evaluation, we run several variants of this cached plan with different
     /// constraints on the timestamps for different atoms. This rule handles building these
     /// variants of the base plan and adding them to `rsb`.
+    ///
+    /// A variant whose focus atom has no row at or after `mid_ts` is empty at
+    /// its first constraint and adds no query; `deltas` remembers, per
+    /// (table, timestamp column, timestamp), whether that is certain (a zero
+    /// size estimate, which never under-counts), so such variants are skipped
+    /// without building their constraints. Any other variant is added exactly
+    /// as before.
     pub(crate) fn add_rules_from_cached(
         &self,
         rsb: &mut RuleSetBuilder,
         mid_ts: Timestamp,
         cached_plan: &CachedPlanInfo,
+        deltas: &mut hashbrown::HashMap<(TableId, ColumnId, Timestamp), bool>,
     ) {
+        let mut no_delta = |rsb: &RuleSetBuilder, atom: usize| {
+            let (table, _, schema_info) = &self.atoms[atom];
+            let ts_col = ColumnId::from_usize(schema_info.ts_col());
+            *deltas.entry((*table, ts_col, mid_ts)).or_insert_with(|| {
+                rsb.estimate_size(*table, Some(Constraint::GeConst { col: ts_col, val: mid_ts.to_value() })) == 0
+            })
+        };
         // For N atoms, we create N queries for seminaive evaluation. We can reuse the cached plan
         // directly.
         if !self.seminaive || (self.atoms.is_empty() && mid_ts == Timestamp::new(0)) {
@@ -789,6 +804,9 @@ impl Query {
             return;
         }
         if let Some(focus_atom) = self.sole_focus {
+            if no_delta(rsb, focus_atom) {
+                return;
+            }
             // There is a single "focus" atom that we will constrain to look at new values.
             let (_, _, schema_info) = &self.atoms[focus_atom];
             let ts_col = ColumnId::from_usize(schema_info.ts_col());
@@ -813,6 +831,9 @@ impl Query {
         let mut constraints: Vec<(core_relations::AtomId, Constraint)> =
             Vec::with_capacity(self.atoms.len());
         'outer: for focus_atom in 0..self.atoms.len() {
+            if no_delta(rsb, focus_atom) {
+                continue;
+            }
             constraints.clear();
             // start with the focus atom since `add_rule_from_cached_plan` will apply the
             // constraints in order, and the focus atom may have an empty delta, which

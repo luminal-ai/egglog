@@ -98,3 +98,76 @@ first run. With ~61K backend rules this was 19 GB on an empty graph and
 ~150 GB for an 8-layer DeepSeek graph. `cached_plans_drop_planning_subsets_and_still_see_new_rows`
 covers it. `(hc as _)` in two removal paths is spelled `HashCode` so the lib test
 target infers the type.
+
+## Patches moved from luminal_trainium's vendored copies (2026-11-28)
+
+These were carried in `luminal_trainium/vendor/{egglog,egglog-bridge,egglog-core-relations}`
+on top of `9d21524350313264a39abcf74eda7323fb8f51e4` and patched in with
+`[patch."https://github.com/luminal-ai/egglog"]`. They now live here, so every
+egglog consumer pins one revision.
+
+### core-relations
+
+`Database::merge_all` collects each stratum's pending tables by walking the
+(small) set of tables to merge and testing stratum membership, instead of
+walking every table of the stratum and testing membership in the pending set,
+and keeps them in a sparse table-id-ordered list instead of a map dense over
+all table ids. A captured graph binds every value with a `let`, so loading the
+40-layer DeepSeek V4.1 program's 1.4M facts was quadratic (each 10k-command
+chunk 0.4 s -> 1.2 s and growing); with this, fact loading went 53.6 s -> 22 s
+and stays linear. The same tables are merged, in the same table-id order.
+
+`RuleSetBuilder` keeps a separate header cache for a single constraint (every
+seminaive timestamp bound), keyed by (table, constraint) instead of a freshly
+collected constraint list. Same headers.
+
+`ExecutionState`'s shared early-stop flag sits in its own
+`crossbeam::utils::CachePadded` cell, off the cache line of its `Arc`'s
+reference count. The parallel join clones and drops handles per drained batch
+while every match loop reads the flag; sharing a line cost ~8.7 s of the
+40-layer saturation profile. Semantics unchanged; schedule 50 s -> ~42 s.
+
+### egglog
+
+Eq-sort globals are rows of one table per sort instead of one table each
+(marked `LUMINAL PATCH`).
+
+- `ast/remove_globals.rs`: `(let name expr)` of an eq-sort is
+  `(set (@let-table:<Sort> key) expr)` on that sort's hidden let table
+  (`(i64) -> <Sort>`, declared at the sort's first `let`), keyed by the
+  global's ordinal in declaration order (`LetTables`). Every reference to the
+  global, in top-level commands and in rule queries, reads that row. Globals
+  of primitive and container sorts keep their zero-argument functions.
+- `lib.rs`: the e-graph owns the `LetTables`; the global's name is still
+  checked for shadowing; the direct (uncompiled) action path admits a
+  let-table read like the zero-argument global read it replaces;
+  `let_name` / `let_table_rows` / `Function::is_let_table` expose the
+  globals to snapshot exporters.
+- `serialize.rs`: the serialized e-graph still names each global's class
+  (`extra["let"]`), in declaration order, and subsumption refresh checks
+  them as before.
+
+The 40-layer DeepSeek V4.1 program binds ~400k values with `let`, and each was
+its own table visited by every rebuild (400,473 one-row tables -> 12 let
+tables; schedule 299 s -> 230 s, rebuild 41 s -> 10 s). Saturation produces the
+same tables apart from the globals' own. The proof-encoding snapshot
+`doc_example_add_function1` is updated (its one encoded `let` is a let-table
+row).
+
+`desugar_command` renders a command to a string (to name an unnamed rule or
+rewrite) only in the arms that use it, with the same text; facts, declarations
+and actions no longer pay for it (~1.1 s of loading the 40-layer program).
+
+The parser's character cursor reads and steps over an ASCII byte directly; any
+other byte takes the old char-boundary path. Same tokens and spans.
+
+### egglog-bridge
+
+`Query::add_rules_from_cached` skips a seminaive variant whose focus atom has
+no row at or after the rule's last run (its first constraint would leave the
+query empty, so core-relations adds nothing for it). Whether a table has such
+rows is probed once per (table, timestamp column, timestamp) per ruleset
+build, with `RuleSetBuilder::estimate_size`, which never under-counts, so a
+variant is skipped only when core-relations would have refused it. The ruleset
+built is unchanged. On the 3-layer DeepSeek V4.1 decode program ruleset
+building went 13.1 s -> 6.4 s (70M variant additions, 98% empty).
