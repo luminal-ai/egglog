@@ -380,7 +380,11 @@ pub struct ExecutionState<'a> {
     pub(crate) changed: bool,
     /// Atomic flag for early stopping of rule execution.
     /// This flag is shared across all handles (clones) of this ExecutionState.
-    stop_match: Arc<AtomicBool>,
+    ///
+    /// Padded to its own cache line: every clone and drop of a handle writes
+    /// the Arc's reference count, and every match loop on every worker reads
+    /// the flag; unpadded, both shared one line and the reads missed.
+    stop_match: Arc<crossbeam::utils::CachePadded<AtomicBool>>,
 }
 
 /// A basic wrapper around an map from table id to a mutation buffer for that table that also
@@ -450,7 +454,7 @@ impl<'a> ExecutionState<'a> {
             db,
             buffers: MutationBuffers::new(db.notification_list, buffers),
             changed: false,
-            stop_match: Arc::new(AtomicBool::new(false)),
+            stop_match: Arc::new(crossbeam::utils::CachePadded::new(AtomicBool::new(false))),
         }
     }
 

@@ -108,6 +108,10 @@ pub struct RuleSetBuilder<'outer> {
     // subsets. Reuse their contents until this builder is consumed, then make
     // a fresh cache after the next execution/rebuild.
     headers: RefCell<HashMap<(TableId, SmallVec<[Constraint; 2]>), Option<JoinHeader>>>,
+    // The same cache for a single constraint (every seminaive timestamp
+    // bound), keyed without building a constraint list: a ruleset build asks
+    // it tens of millions of times, mostly to find a rule's delta empty.
+    single_headers: RefCell<HashMap<(TableId, Constraint), Option<JoinHeader>>>,
 }
 
 impl<'outer> RuleSetBuilder<'outer> {
@@ -116,6 +120,7 @@ impl<'outer> RuleSetBuilder<'outer> {
             rule_set: Default::default(),
             db,
             headers: Default::default(),
+            single_headers: Default::default(),
         }
     }
 
@@ -151,26 +156,41 @@ impl<'outer> RuleSetBuilder<'outer> {
         atom: AtomId,
         constraints: &[Constraint],
     ) -> Option<JoinHeader> {
+        if let [constraint] = constraints {
+            let mut single = self.single_headers.borrow_mut();
+            let cached = single
+                .entry((table, constraint.clone()))
+                .or_insert_with(|| self.process_header(table, atom, constraints));
+            return cached.as_ref().map(|header| {
+                let mut header = header.clone();
+                header.atom = atom;
+                header
+            });
+        }
         let key = (table, constraints.iter().cloned().collect());
         let mut headers = self.headers.borrow_mut();
-        let cached = headers.entry(key).or_insert_with(|| {
-            let processed = self.db.process_constraints(table, constraints);
-            if !processed.slow.is_empty() {
-                panic!(
-                    "Cached plans only support constraints with a fast pushdown. \
-                     Got: {constraints:?} for table {table:?}",
-                );
-            }
-            (processed.subset.size() != 0).then(|| JoinHeader {
-                atom,
-                constraints: processed.fast,
-                subset: Arc::new(processed.subset),
-            })
-        });
+        let cached = headers.entry(key).or_insert_with(|| self.process_header(table, atom, constraints));
         cached.as_ref().map(|header| {
             let mut header = header.clone();
             header.atom = atom;
             header
+        })
+    }
+
+    /// The header `constraints` give an atom over `table`; `None` if they
+    /// leave the table empty.
+    fn process_header(&self, table: TableId, atom: AtomId, constraints: &[Constraint]) -> Option<JoinHeader> {
+        let processed = self.db.process_constraints(table, constraints);
+        if !processed.slow.is_empty() {
+            panic!(
+                "Cached plans only support constraints with a fast pushdown. \
+                 Got: {constraints:?} for table {table:?}",
+            );
+        }
+        (processed.subset.size() != 0).then(|| JoinHeader {
+            atom,
+            constraints: processed.fast,
+            subset: Arc::new(processed.subset),
         })
     }
 
