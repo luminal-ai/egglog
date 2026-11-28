@@ -309,6 +309,9 @@ pub struct EGraph {
     proof_state: EncodingState,
     /// In proof mode, this is the program before proof instrumentation and the version we use for proof checking.
     proof_check_program: Vec<ResolvedNCommand>,
+    /// The per-sort tables holding eq-sort globals (LUMINAL PATCH; see
+    /// `ast::remove_globals`).
+    lets: remove_globals::LetTables,
 }
 
 /// A user-defined command allows users to inject custom command that can be called
@@ -352,6 +355,12 @@ impl Function {
     /// Whether this is a let binding
     pub fn is_let_binding(&self) -> bool {
         self.decl.internal_let
+    }
+
+    /// Whether this is a let table: each row binds one eq-sort global,
+    /// named by [`EGraph::let_name`] (LUMINAL PATCH).
+    pub fn is_let_table(&self) -> bool {
+        remove_globals::LetTables::is_let_table(&self.decl.name)
     }
 
     /// Whether this function is internally hidden (e.g., compiler-generated
@@ -401,6 +410,7 @@ impl Default for EGraph {
             command_macros: Default::default(),
             proof_state,
             proof_check_program: vec![],
+            lets: Default::default(),
         };
         add_base_sort(&mut eg, UnitSort, span!()).unwrap();
         add_base_sort(&mut eg, StringSort, span!()).unwrap();
@@ -1211,19 +1221,18 @@ impl EGraph {
             && self.direct_constructor_action(actions.iter().next().unwrap())
         {
             use crate::exec_state::{Core, Write};
+            // Only a global whose `let` failed has no row to read.
+            let unset = || Error::BackendError("lookup of a global that was never set".into());
             return self.update(|mut state| {
                 match actions.iter().next().unwrap() {
                     ResolvedAction::Expr(_, expr) => {
-                        state.eval_resolved_expr(expr, &[])
-                            .expect("admitted constructor expression is total");
+                        state.eval_resolved_expr(expr, &[]).ok_or_else(unset)?;
                     }
                     ResolvedAction::Set(_, ResolvedCall::Func(function), inputs, expr) => {
                         let keys = inputs.iter().map(|input|
-                            state.eval_resolved_expr(input, &[])
-                                .expect("admitted constructor key is total")
-                        ).collect();
-                        let value = state.eval_resolved_expr(expr, &[])
-                            .expect("admitted constructor expression is total");
+                            state.eval_resolved_expr(input, &[]).ok_or_else(unset)
+                        ).collect::<Result<_, _>>()?;
+                        let value = state.eval_resolved_expr(expr, &[]).ok_or_else(unset)?;
                         state.set(&function.name, crate::api::RawValues(keys), value)?;
                     }
                     _ => unreachable!("admitted constructor action"),
@@ -1265,6 +1274,14 @@ impl EGraph {
         fn total(graph: &EGraph, expr: &ResolvedExpr) -> bool {
             match expr {
                 ResolvedExpr::Lit(..) => true,
+                // A declared eq-sort global: its row was set when its `let`
+                // ran (a missing row is reported by `eval_actions`).
+                ResolvedExpr::Call(_, ResolvedCall::Func(function), inputs)
+                    if remove_globals::LetTables::is_let_table(&function.name) =>
+                {
+                    matches!(inputs.as_slice(), [ResolvedExpr::Lit(_, Literal::Int(key))]
+                        if graph.lets.name(*key).is_some())
+                }
                 ResolvedExpr::Call(_, ResolvedCall::Func(function), inputs) => {
                     (function.subtype == FunctionSubtype::Constructor
                         || (inputs.is_empty()
@@ -1289,6 +1306,31 @@ impl EGraph {
             }
             _ => false,
         }
+    }
+
+    /// The global a let-table row binds, from the row's key column
+    /// (LUMINAL PATCH; see `ast::remove_globals`).
+    pub fn let_name(&self, key: Value) -> Option<&str> {
+        self.lets.name(self.backend.base_values().unwrap::<i64>(key))
+    }
+
+    /// Every eq-sort global stored in a let table, in declaration order:
+    /// its name, its let table and its value. This is the order the
+    /// per-global tables these replace were registered in.
+    pub fn let_table_rows(&self) -> Vec<(&str, &Function, Value)> {
+        let mut rows = Vec::with_capacity(self.lets.len());
+        for function in self.functions.values().filter(|f| f.is_let_table()) {
+            self.backend.for_each_while(function.backend_id, |row| {
+                rows.push((self.value_to_base::<i64>(row.vals[0]), function, row.vals[1]));
+                true
+            });
+        }
+        rows.sort_unstable_by_key(|&(key, ..)| key);
+        rows.into_iter()
+            .map(|(key, function, value)| {
+                (self.lets.name(key).expect("let-table key names a global"), function, value)
+            })
+            .collect()
     }
 
     /// Get the list of all functions in the e-graph.
@@ -1461,7 +1503,7 @@ impl EGraph {
             output_sort,
             context,
         )?;
-        Ok(remove_globals::remove_globals_expr(resolved))
+        Ok(remove_globals::remove_globals_expr(&self.lets, resolved))
     }
 
     /// Replace literal `(unstable-fn "...")` targets with hidden evaluator bindings.
@@ -2137,7 +2179,15 @@ impl EGraph {
         } else {
             let mut typechecked = self.typecheck_program(&desugared)?;
 
-            typechecked = remove_globals::remove_globals(typechecked, &mut self.parser.symbol_gen);
+            typechecked = remove_globals::remove_globals(
+                typechecked,
+                &mut self.parser.symbol_gen,
+                &mut self.lets,
+                &self.type_info,
+            );
+            for (name, span) in self.lets.drain_pending() {
+                self.names.check_let_table_global(name, span)?;
+            }
             for command in &typechecked {
                 self.names.check_shadowing(command)?;
             }
@@ -2183,7 +2233,12 @@ impl EGraph {
                 let desugared_typechecked = remove_globals::remove_globals(
                     desugared_typechecked,
                     &mut self.parser.symbol_gen,
+                    &mut self.lets,
+                    &self.type_info,
                 );
+                for (name, span) in self.lets.drain_pending() {
+                    self.names.check_let_table_global(name, span)?;
+                }
 
                 new_typechecked.extend(desugared_typechecked);
             }

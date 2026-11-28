@@ -16,6 +16,13 @@ impl Names {
         }
     }
 
+    /// A global stored as a let-table row is checked like the zero-argument
+    /// function it replaces (LUMINAL PATCH).
+    pub(crate) fn check_let_table_global(&mut self, name: String, span: Span) -> Result<(), Error> {
+        self.track_global_alias(&name, &span);
+        self.check(name, span)
+    }
+
     fn track_global_alias(&mut self, name: &str, span: &Span) {
         if let Some(stripped) = name.strip_prefix(GLOBAL_NAME_PREFIX) {
             self.global_aliases

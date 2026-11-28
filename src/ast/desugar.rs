@@ -9,7 +9,15 @@ pub(crate) fn desugar_command(
     parser: &mut Parser,
     proof_testing: bool,
 ) -> Result<Vec<NCommand>, Error> {
-    let rule_name = rule_name(&command);
+    // The rendered command names an unnamed rule. Only the rule arms read
+    // it; rendering every fact and declaration for nothing was a large
+    // share of loading a program of hundreds of thousands of facts.
+    let rule_name = match &command {
+        Command::Rewrite(_, rewrite, _) if rewrite.name.is_empty() => rule_name(&command),
+        Command::BiRewrite(..) => rule_name(&command),
+        Command::Rule { rule } if rule.name.is_empty() => rule_name(&command),
+        _ => String::new(),
+    };
     let res = match command {
         Command::Function {
             span,

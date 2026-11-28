@@ -1126,11 +1126,20 @@ impl SexpParser {
     }
 
     fn current_char(&self) -> Option<char> {
-        self.source.contents[self.index..].chars().next()
+        // ASCII (all of a generated program but its string literals) is
+        // its own char; only a multi-byte one needs the slice and decode.
+        match self.source.contents.as_bytes().get(self.index) {
+            Some(&byte) if byte.is_ascii() => Some(char::from(byte)),
+            _ => self.source.contents[self.index..].chars().next(),
+        }
     }
 
     fn advance_char(&mut self) {
         assert!(self.index < self.source.contents.len());
+        if self.source.contents.as_bytes()[self.index].is_ascii() {
+            self.index += 1;
+            return;
+        }
         loop {
             self.index += 1;
             if self.source.contents.is_char_boundary(self.index) {

@@ -4,13 +4,76 @@
 //! Primitives are translated into functions with a primitive output.
 //! When a globally-bound primitive value is used in the actions of a rule,
 //! we add a new variable to the query bound to the primitive value.
+//!
+//! LUMINAL PATCH: a global of an eq-sort is not a table of its own. Every
+//! such global of one sort is a row of that sort's let table
+//! (`@let-table:<sort>`, `(i64) -> <sort>`), keyed by the global's ordinal
+//! in declaration order ([`LetTables`]). A program binding every value of a
+//! captured model (the 40-layer DeepSeek graph: 432k `let`s) otherwise
+//! carried one database table per binding, which every rebuild visits.
+//! The bound class, its canonicalization and every reference are the same;
+//! the snapshot exporters still report each global's name on its class.
 
 use crate::*;
 use crate::{core::ResolvedCall, typechecking::FuncType};
 use egglog_ast::generic_ast::{GenericAction, GenericExpr, GenericFact, GenericRule};
 
+/// Name prefix of the per-sort let tables.
+pub const LET_TABLE_PREFIX: &str = "@let-table:";
+
+/// The let tables of an e-graph and the eq-sort globals stored in them.
+#[derive(Clone, Default)]
+pub struct LetTables {
+    /// Sort name -> its let table's signature.
+    tables: HashMap<String, Arc<FuncType>>,
+    /// Global name -> its key (ordinal in declaration order).
+    keys: HashMap<String, i64>,
+    /// Key -> global name.
+    names: Vec<String>,
+    /// Globals declared since the last drain, for shadowing checks.
+    pending: Vec<(String, Span)>,
+}
+
+impl LetTables {
+    /// The global named by `key` in its sort's let table.
+    pub fn name(&self, key: i64) -> Option<&str> {
+        usize::try_from(key).ok().and_then(|key| self.names.get(key)).map(String::as_str)
+    }
+
+    /// The number of globals stored in let tables.
+    pub fn len(&self) -> usize {
+        self.names.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.names.is_empty()
+    }
+
+    /// Whether `function` is a let table.
+    pub fn is_let_table(function: &str) -> bool {
+        function.starts_with(LET_TABLE_PREFIX)
+    }
+
+    pub(crate) fn drain_pending(&mut self) -> Vec<(String, Span)> {
+        std::mem::take(&mut self.pending)
+    }
+
+    /// The call reading `var` from its let table, if it is stored in one.
+    fn lookup(&self, span: &Span, var: &ResolvedVar) -> Option<ResolvedExpr> {
+        let key = *self.keys.get(&var.name)?;
+        let table = self.tables.get(var.sort.name())?;
+        Some(GenericExpr::Call(
+            span.clone(),
+            ResolvedCall::Func(table.clone()),
+            vec![GenericExpr::Lit(span.clone(), Literal::Int(key))],
+        ))
+    }
+}
+
 struct GlobalRemover<'a> {
     fresh: &'a mut SymbolGen,
+    lets: &'a mut LetTables,
+    type_info: &'a TypeInfo,
 }
 
 /// Removes all globals from a program.
@@ -30,6 +93,8 @@ struct GlobalRemover<'a> {
 /// (set (x) 3)
 /// (Add (x) (x))
 /// ```
+/// (an eq-sort global is instead a row of its sort's let table: see the
+/// module documentation).
 ///
 /// If later, this global is referenced in a rule:
 /// ```ignore
@@ -45,8 +110,10 @@ struct GlobalRemover<'a> {
 pub(crate) fn remove_globals(
     prog: Vec<ResolvedNCommand>,
     fresh: &mut SymbolGen,
+    lets: &mut LetTables,
+    type_info: &TypeInfo,
 ) -> Vec<ResolvedNCommand> {
-    let mut remover = GlobalRemover { fresh };
+    let mut remover = GlobalRemover { fresh, lets, type_info };
     prog.into_iter()
         .flat_map(|cmd| remover.remove_globals_cmd(cmd))
         .collect()
@@ -65,31 +132,90 @@ fn resolved_var_to_call(var: &ResolvedVar) -> ResolvedCall {
     }))
 }
 
+/// The expression reading global `var`: its let-table row, or its own
+/// zero-argument function.
+fn global_read(lets: &LetTables, span: &Span, var: &ResolvedVar) -> ResolvedExpr {
+    lets.lookup(span, var)
+        .unwrap_or_else(|| GenericExpr::Call(span.clone(), resolved_var_to_call(var), vec![]))
+}
+
 /// TODO (yz) it would be better to implement replace_global_var
 /// as a function from ResolvedVar to ResolvedExpr
 /// and use it as an argument to `subst` instead of `visit_expr`,
 /// but we have not implemented `subst` for command.
-fn replace_global_vars(expr: ResolvedExpr) -> ResolvedExpr {
+fn replace_global_vars(lets: &LetTables, expr: ResolvedExpr) -> ResolvedExpr {
     match expr.get_global_var() {
-        Some(resolved_var) => {
-            GenericExpr::Call(expr.span(), resolved_var_to_call(&resolved_var), vec![])
-        }
+        Some(resolved_var) => global_read(lets, &expr.span(), &resolved_var),
         None => expr,
     }
 }
 
-pub(crate) fn remove_globals_expr(expr: ResolvedExpr) -> ResolvedExpr {
-    expr.visit_exprs(&mut replace_global_vars)
+pub(crate) fn remove_globals_expr(lets: &LetTables, expr: ResolvedExpr) -> ResolvedExpr {
+    expr.visit_exprs(&mut |expr| replace_global_vars(lets, expr))
 }
 
-fn remove_globals_action(action: ResolvedAction) -> ResolvedAction {
-    action.visit_exprs(&mut replace_global_vars)
+fn remove_globals_action(lets: &LetTables, action: ResolvedAction) -> ResolvedAction {
+    action.visit_exprs(&mut |expr| replace_global_vars(lets, expr))
 }
 
 impl GlobalRemover<'_> {
+    /// The let table of `sort`, declared (returned as a command) on first use.
+    fn let_table(&mut self, span: &Span, sort: &ArcSort) -> (Arc<FuncType>, Option<ResolvedNCommand>) {
+        if let Some(table) = self.lets.tables.get(sort.name()) {
+            return (table.clone(), None);
+        }
+        let name = format!("{LET_TABLE_PREFIX}{}", sort.name());
+        let key_sort = self
+            .type_info
+            .get_sort_by_name("i64")
+            .expect("i64 is a base sort")
+            .clone();
+        let table = Arc::new(FuncType {
+            name: name.clone(),
+            subtype: FunctionSubtype::Custom,
+            input: vec![key_sort],
+            output: sort.clone(),
+        });
+        self.lets.tables.insert(sort.name().to_owned(), table.clone());
+        let decl = ResolvedFunctionDecl {
+            name,
+            subtype: FunctionSubtype::Custom,
+            schema: Schema {
+                input: vec!["i64".to_owned()],
+                output: sort.name().to_owned(),
+            },
+            merge: None,
+            cost: None,
+            unextractable: true,
+            internal_hidden: true,
+            internal_let: false,
+            span: span.clone(),
+            term_constructor: None,
+        };
+        (table, Some(GenericNCommand::Function(decl)))
+    }
+
     fn remove_globals_cmd(&mut self, cmd: ResolvedNCommand) -> Vec<ResolvedNCommand> {
         match cmd {
             GenericNCommand::CoreAction(action) => match action {
+                GenericAction::Let(span, name, expr) if expr.output_type().is_eq_sort() => {
+                    let ty = expr.output_type();
+                    let (table, declaration) = self.let_table(&span, &ty);
+                    let key = i64::try_from(self.lets.names.len()).expect("let keys fit in i64");
+                    let value = remove_globals_expr(self.lets, expr);
+                    self.lets.keys.insert(name.name.clone(), key);
+                    self.lets.names.push(name.name.clone());
+                    self.lets.pending.push((name.name, span.clone()));
+                    declaration
+                        .into_iter()
+                        .chain(std::iter::once(GenericNCommand::CoreAction(GenericAction::Set(
+                            span.clone(),
+                            ResolvedCall::Func(table),
+                            vec![GenericExpr::Lit(span, Literal::Int(key))],
+                            value,
+                        ))))
+                        .collect()
+                }
                 GenericAction::Let(span, name, expr) => {
                     let ty = expr.output_type();
 
@@ -120,11 +246,11 @@ impl GlobalRemover<'_> {
                             span,
                             resolved_call,
                             vec![],
-                            remove_globals_expr(expr),
+                            remove_globals_expr(self.lets, expr),
                         )),
                     ]
                 }
-                _ => vec![GenericNCommand::CoreAction(remove_globals_action(action))],
+                _ => vec![GenericNCommand::CoreAction(remove_globals_action(self.lets, action))],
             },
             GenericNCommand::NormRule { rule } => {
                 // A map from the global variables in actions to their new names
@@ -147,14 +273,11 @@ impl GlobalRemover<'_> {
                     }
                     expr
                 });
+                let lets = &*self.lets;
                 let new_facts: Vec<ResolvedFact> = globals
                     .iter()
                     .map(|(old, new)| {
-                        GenericFact::Eq(
-                            new.span(),
-                            GenericExpr::Call(new.span(), resolved_var_to_call(old), vec![]),
-                            new.clone(),
-                        )
+                        GenericFact::Eq(new.span(), global_read(lets, &new.span(), old), new.clone())
                     })
                     .collect();
 
@@ -164,7 +287,7 @@ impl GlobalRemover<'_> {
                     body: rule
                         .body
                         .iter()
-                        .map(|fact| fact.clone().visit_exprs(&mut replace_global_vars))
+                        .map(|fact| fact.clone().visit_exprs(&mut |expr| replace_global_vars(lets, expr)))
                         .chain(new_facts)
                         .collect(),
                     // replace references to globals with the newly bound names
@@ -192,7 +315,65 @@ impl GlobalRemover<'_> {
                 removed.push(new_command);
                 removed
             }
-            _ => vec![cmd.visit_exprs(&mut replace_global_vars)],
+            _ => {
+                let lets = &*self.lets;
+                vec![cmd.visit_exprs(&mut |expr| replace_global_vars(lets, expr))]
+            }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::*;
+
+    const PROGRAM: &str = r#"
+        (datatype Math (Num i64) (Add Math Math))
+        (let a (Num 1))
+        (let b (Add a a))
+        (let n 3)
+        (let c (Num n))
+        (union a c)
+        (rule ((= x (Add y y))) ((Add b x)) :name "uses-a-global")
+        (run 1)
+        (check (= (Add a a) b))
+        (check (= c (Num 1)))
+        (check (Add b b))
+    "#;
+
+    #[test]
+    fn eq_sort_globals_share_one_table_per_sort() {
+        let mut egraph = EGraph::default();
+        egraph.parse_and_run_program(None, PROGRAM).unwrap();
+        let tables: Vec<_> = egraph
+            .functions_iter()
+            .filter(|(_, f)| f.is_let_table())
+            .map(|(name, f)| (name.clone(), egraph.snapshot_reader().table_size(f)))
+            .collect();
+        assert_eq!(tables, [(format!("{}Math", super::LET_TABLE_PREFIX), 3)]);
+        // The primitive global keeps its own zero-argument function.
+        assert!(egraph.functions_iter().any(|(name, f)| name == "n" && f.is_let_binding()));
+        let rows: Vec<_> = egraph.let_table_rows().iter().map(|(name, ..)| *name).collect();
+        assert_eq!(rows, ["a", "b", "c"]);
+        // Each global still names its class, in declaration order.
+        let serialized = egraph.serialize(SerializeConfig::default()).egraph;
+        let mut lets: Vec<_> = serialized
+            .class_data
+            .values()
+            .filter_map(|data| data.extra.get("let").cloned())
+            .collect();
+        lets.sort();
+        assert_eq!(lets, ["a, c", "b", "n"]);
+        let mut snapshot = serialized;
+        assert!(egraph.refresh_serialized_subsumption(&mut snapshot, &[]));
+    }
+
+    #[test]
+    fn eq_sort_globals_are_still_checked_for_shadowing() {
+        let mut egraph = EGraph::default();
+        let error = egraph
+            .parse_and_run_program(None, "(datatype M (K i64)) (let a (K 1)) (let a (K 2))")
+            .unwrap_err();
+        assert!(matches!(error, Error::Shadowing(..)), "{error}");
     }
 }

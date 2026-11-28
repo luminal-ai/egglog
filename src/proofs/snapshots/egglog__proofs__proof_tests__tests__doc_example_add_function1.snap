@@ -1,6 +1,5 @@
 ---
 source: src/proofs/proof_tests.rs
-assertion_line: 341
 expression: snapshot
 ---
 (ruleset __6:parent:)
@@ -54,10 +53,10 @@ expression: snapshot
       ((set (__7:AddView: c0_ c1_ c2_leader_) ())
        (delete (__7:AddView: c0_ c1_ c2_)))
         :ruleset __10:rebuilding: :name "__12:rebuild_rule:" :internal-include-subsumed)
-(function __1:v:3 () Math :no-merge :unextractable :internal-let)
-(set (__1:v:3) (Add 1 2))
-(set (__7:AddView: 1 2 (__1:v:3)) ())
-(set (__7:UF_Math: (ordering-max (__1:v:3) (__1:v:3)) (ordering-min (__1:v:3) (__1:v:3))) ())
+(function __let-table:Math (i64) Math :no-merge :unextractable :internal-hidden)
+(set (__let-table:Math 0) (Add 1 2))
+(set (__7:AddView: 1 2 (__let-table:Math 0)) ())
+(set (__7:UF_Math: (ordering-max (__let-table:Math 0) (__let-table:Math 0)) (ordering-min (__let-table:Math 0) (__let-table:Math 0))) ())
 (run-schedule (seq (saturate (seq (run __18:rebuilding_cleanup:) (saturate (run __13:single_parent:)) (saturate (run __6:parent:)) (saturate (run __17:uf_function_index:)) (run __10:rebuilding:))) (run __22:delete_subsume_ruleset:)))
 (rule ((= __1:v:5 (__7:AddView: a b __1:v:4)))
       ((let __1:v:7 (Add a b))

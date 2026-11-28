@@ -154,6 +154,20 @@ impl EGraph {
         }
         let mut updates = Vec::new();
         for (name, function) in &self.functions {
+            if function.is_let_table() {
+                let mut matches = true;
+                self.backend.for_each_while(function.backend_id, |row| {
+                    let previous = self.let_name(row.vals[0]).and_then(|name| globals.remove(name));
+                    let class = self
+                        .value_to_class_id(&function.func_type.output, *row.vals.last().unwrap());
+                    matches = previous.is_some_and(|previous| *previous == class);
+                    matches
+                });
+                if !matches {
+                    return false;
+                }
+                continue;
+            }
             if !function.decl.internal_let && !include(name) {
                 continue;
             }
@@ -308,8 +322,24 @@ impl EGraph {
         )> = Vec::new();
         let mut functions_kept = 0usize;
         let mut let_bindings = HashMap::default();
+        let mut let_tables_listed = false;
         let mut class_ids = ClassIDs::default();
         for (name, function) in self.functions.iter() {
+            if function.is_let_table() {
+                // Every let table's globals at the first one's place, in
+                // declaration order, as the per-global tables listed them.
+                if !let_tables_listed {
+                    let_tables_listed = true;
+                    for (global, table, value) in self.let_table_rows() {
+                        let class_id = class_ids.get(self, &table.func_type.output, value);
+                        let_bindings
+                            .entry(class_id)
+                            .or_insert_with(Vec::new)
+                            .push(global.to_owned());
+                    }
+                }
+                continue;
+            }
             if !function.decl.internal_let && !include(name) {
                 discarded_functions.push(name.clone());
                 continue;
