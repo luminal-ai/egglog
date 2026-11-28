@@ -154,6 +154,20 @@ same tables apart from the globals' own. The proof-encoding snapshot
 `doc_example_add_function1` is updated (its one encoded `let` is a let-table
 row).
 
+Two boundaries keep egglog's own behaviour where the let table must not show:
+
+- A let table is only the one this e-graph declared (`LetTables::declares`,
+  `Function::let_table`). When a resolved program's text runs again in another
+  e-graph (the `_desugar` test runs), `@let-table:<Sort>` is an ordinary
+  function and its rows carry no global names.
+- `file_supports_proofs` resolves with let tables off (`LetTables::disabled`),
+  so its check reads globals as upstream writes them and classifies every test
+  file exactly as before.
+
+`test_desugar_includes` and two `test_command_macros` assertions now expect the
+let-table form of a resolved `let`. The rest of the suite fails exactly the
+tests that fail on the fork's base revision.
+
 `desugar_command` renders a command to a string (to name an unnamed rule or
 rewrite) only in the arms that use it, with the same text; facts, declarations
 and actions no longer pay for it (~1.1 s of loading the 40-layer program).

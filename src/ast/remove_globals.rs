@@ -32,6 +32,10 @@ pub struct LetTables {
     names: Vec<String>,
     /// Globals declared since the last drain, for shadowing checks.
     pending: Vec<(String, Span)>,
+    /// Keep every global in its own zero-argument function, as upstream does.
+    /// Set by [`crate::file_supports_proofs`], whose check reads the resolved
+    /// program as upstream's global removal writes it.
+    pub(crate) disabled: bool,
 }
 
 impl LetTables {
@@ -49,9 +53,14 @@ impl LetTables {
         self.names.is_empty()
     }
 
-    /// Whether `function` is a let table.
-    pub fn is_let_table(function: &str) -> bool {
-        function.starts_with(LET_TABLE_PREFIX)
+    /// Whether `function` is a let table that this e-graph declared for its
+    /// globals. A function of the same name declared by program text (a
+    /// resolved program run again in another e-graph) is an ordinary function.
+    pub fn declares(&self, function: &str) -> bool {
+        function
+            .strip_prefix(LET_TABLE_PREFIX)
+            .and_then(|sort| self.tables.get(sort))
+            .is_some_and(|table| table.name == function)
     }
 
     pub(crate) fn drain_pending(&mut self) -> Vec<(String, Span)> {
@@ -198,7 +207,9 @@ impl GlobalRemover<'_> {
     fn remove_globals_cmd(&mut self, cmd: ResolvedNCommand) -> Vec<ResolvedNCommand> {
         match cmd {
             GenericNCommand::CoreAction(action) => match action {
-                GenericAction::Let(span, name, expr) if expr.output_type().is_eq_sort() => {
+                GenericAction::Let(span, name, expr)
+                    if expr.output_type().is_eq_sort() && !self.lets.disabled =>
+                {
                     let ty = expr.output_type();
                     let (table, declaration) = self.let_table(&span, &ty);
                     let key = i64::try_from(self.lets.names.len()).expect("let keys fit in i64");

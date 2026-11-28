@@ -441,6 +441,9 @@ pub fn file_supports_proofs(path: &Path) -> bool {
     };
 
     let mut egraph = EGraph::default();
+    // The check reads globals as upstream removes them, one function each
+    // (LUMINAL PATCH: not as let-table rows).
+    egraph.lets.disabled = true;
     let filename = canonical.to_string_lossy().into_owned();
     let desugared = match egraph.resolve_program(Some(filename.clone()), &contents) {
         Ok(commands) => commands,

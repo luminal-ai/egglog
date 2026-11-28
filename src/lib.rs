@@ -334,6 +334,8 @@ pub struct Function {
     func_type: Arc<FuncType>,
     can_subsume: bool,
     backend_id: egglog_bridge::FunctionId,
+    /// Declared by this e-graph as an eq-sort let table (LUMINAL PATCH).
+    let_table: bool,
 }
 
 impl Function {
@@ -360,7 +362,7 @@ impl Function {
     /// Whether this is a let table: each row binds one eq-sort global,
     /// named by [`EGraph::let_name`] (LUMINAL PATCH).
     pub fn is_let_table(&self) -> bool {
-        remove_globals::LetTables::is_let_table(&self.decl.name)
+        self.let_table
     }
 
     /// Whether this function is internally hidden (e.g., compiler-generated
@@ -872,6 +874,7 @@ impl EGraph {
             func_type,
             can_subsume,
             backend_id,
+            let_table: self.lets.declares(&decl.name),
         };
 
         let old = self.functions.insert(decl.name.clone(), function);
@@ -1277,7 +1280,7 @@ impl EGraph {
                 // A declared eq-sort global: its row was set when its `let`
                 // ran (a missing row is reported by `eval_actions`).
                 ResolvedExpr::Call(_, ResolvedCall::Func(function), inputs)
-                    if remove_globals::LetTables::is_let_table(&function.name) =>
+                    if graph.lets.declares(&function.name) =>
                 {
                     matches!(inputs.as_slice(), [ResolvedExpr::Lit(_, Literal::Int(key))]
                         if graph.lets.name(*key).is_some())
