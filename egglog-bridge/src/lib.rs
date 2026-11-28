@@ -133,6 +133,9 @@ pub struct EGraph {
     rules: DenseIdMapWithReuse<RuleId, RuleInfo>,
     funcs: DenseIdMap<FunctionId, FunctionInfo>,
     panic_message: SideChannel<String>,
+    /// `:no-merge` conflicts on id-valued functions, held until the
+    /// union-find settles (see [`DeferredAssertEq`]).
+    deferred_eq: DeferredEqChecks,
     /// This is a cache of all the different panic messages that we may use while executing rules
     /// against the EGraph. Oftentimes, these messages are generated dynamically: keeping this map
     /// around allows us to cache external function ids with repeat panic messages and they can
@@ -254,6 +257,7 @@ impl EGraph {
             rules: Default::default(),
             funcs: Default::default(),
             panic_message,
+            deferred_eq: Default::default(),
             panic_funcs,
             report_level: Default::default(),
             action_registry,
@@ -632,7 +636,8 @@ impl EGraph {
         let mut read_deps = IndexSet::<TableId>::new();
         let mut write_deps = IndexSet::<TableId>::new();
         merge.fill_deps(self, &mut read_deps, &mut write_deps);
-        let merge_fn = merge.to_callback(schema_math, &name, self);
+        let ret_is_id = matches!(schema.last(), Some(ColumnTy::Id));
+        let merge_fn = merge.to_callback(schema_math, &name, ret_is_id, self);
         let table = install_thread_pool(self.thread_pool(), || {
             SortedWritesTable::new(
                 n_args,
@@ -729,6 +734,10 @@ impl EGraph {
             // Rebuilding is only necessary when new unions have been made because ids may need to be updated.
             // Adding terms doesn't necessarily touch the union-find, only doing a union between existing ids does.
             self.inc_ts();
+            self.settle_deferred_eq();
+            if let Some(message) = self.panic_message.lock().unwrap().take() {
+                return Err(PanicError(message).into());
+            }
             return Ok(iteration_report);
         }
 
@@ -743,7 +752,33 @@ impl EGraph {
         Ok(iteration_report)
     }
 
+    /// Close the union-find under congruence, then hold every `:no-merge`
+    /// conflict seen on the way to the closed union-find.
     fn rebuild(&mut self) -> Result<()> {
+        self.rebuild_to_fixpoint()?;
+        self.settle_deferred_eq();
+        Ok(())
+    }
+
+    /// A `:no-merge` conflict on an id-valued function is a violation only if
+    /// its two values are still two classes once congruence closure is done:
+    /// a rebuild pass canonicalizes every table against the union-find as it
+    /// stood when the pass began, so a key can collapse one pass before the
+    /// values it maps to. Report the first conflict whose values stayed apart.
+    fn settle_deferred_eq(&mut self) {
+        let pending = std::mem::take(&mut *self.deferred_eq.lock().unwrap());
+        for (cur, new, message) in pending {
+            if self.get_canon_in_uf(cur) != self.get_canon_in_uf(new) {
+                let mut guard = self.panic_message.lock().unwrap();
+                if guard.is_none() {
+                    *guard = Some(message.to_string());
+                }
+                return;
+            }
+        }
+    }
+
+    fn rebuild_to_fixpoint(&mut self) -> Result<()> {
         let do_parallel = egglog_concurrency::current_num_threads() > 1;
         if self.db.get_table(self.uf_table).rebuilder(&[]).is_some() {
             // The UF implementation supports "native"  rebuilding.
@@ -1113,6 +1148,8 @@ impl EGraph {
             // Rebuilding is only necessary when new unions have been made because ids may need to be updated.
             // Adding terms doesn't necessarily touch the union-find, only doing a union between existing ids does.
             self.rebuild()?;
+        } else {
+            self.settle_deferred_eq();
         }
         if let Some(message) = self.panic_message.lock().unwrap().take() {
             return Err(PanicError(message).into());
@@ -1222,9 +1259,10 @@ impl MergeFn {
         &self,
         schema_math: SchemaMath,
         function_name: &str,
+        ret_is_id: bool,
         egraph: &mut EGraph,
     ) -> Box<core_relations::MergeFn> {
-        let resolved = self.resolve(function_name, egraph);
+        let resolved = self.resolve(function_name, ret_is_id, egraph);
 
         Box::new(move |state, cur, new, out| {
             let timestamp = new[schema_math.ts_col()];
@@ -1262,11 +1300,21 @@ impl MergeFn {
         })
     }
 
-    fn resolve(&self, function_name: &str, egraph: &mut EGraph) -> ResolvedMergeFn {
+    fn resolve(
+        &self,
+        function_name: &str,
+        ret_is_id: bool,
+        egraph: &mut EGraph,
+    ) -> ResolvedMergeFn {
         match self {
             MergeFn::Const(v) => ResolvedMergeFn::Const(*v),
             MergeFn::Old => ResolvedMergeFn::Old,
             MergeFn::New => ResolvedMergeFn::New,
+            MergeFn::AssertEq if ret_is_id => ResolvedMergeFn::DeferredAssertEq {
+                defer: egraph.new_deferred_assert_eq(format!(
+                    "Illegal merge attempted for function {function_name}"
+                )),
+            },
             MergeFn::AssertEq => ResolvedMergeFn::AssertEq {
                 panic: egraph.new_panic(format!(
                     "Illegal merge attempted for function {function_name}"
@@ -1283,7 +1331,7 @@ impl MergeFn {
                 prim: *prim,
                 args: args
                     .iter()
-                    .map(|arg| arg.resolve(function_name, egraph))
+                    .map(|arg| arg.resolve(function_name, ret_is_id, egraph))
                     .collect::<Vec<_>>(),
                 panic: egraph.new_panic(format!(
                     "Merge function for {function_name} primitive call failed"
@@ -1305,7 +1353,7 @@ impl MergeFn {
                     )),
                     args: args
                         .iter()
-                        .map(|arg| arg.resolve(function_name, egraph))
+                        .map(|arg| arg.resolve(function_name, ret_is_id, egraph))
                         .collect::<Vec<_>>(),
                 }
             }
@@ -1323,6 +1371,11 @@ enum ResolvedMergeFn {
     New,
     AssertEq {
         panic: ExternalFunctionId,
+    },
+    /// `AssertEq` on an id-valued function: a conflict is recorded and
+    /// judged once the union-find has settled.
+    DeferredAssertEq {
+        defer: ExternalFunctionId,
     },
     UnionId {
         uf_table: TableId,
@@ -1349,6 +1402,12 @@ impl ResolvedMergeFn {
                 if cur != new {
                     let res = state.call_external_func(*panic, &[]);
                     assert_eq!(res, None);
+                }
+                cur
+            }
+            ResolvedMergeFn::DeferredAssertEq { defer } => {
+                if cur != new {
+                    let _ = state.call_external_func(*defer, &[cur, new]);
                 }
                 cur
             }
@@ -1775,6 +1834,30 @@ impl<F> Clone for LazyPanic<F> {
     }
 }
 
+/// The `:no-merge` conflicts a [`DeferredAssertEq`] holds: the kept value,
+/// the dropped one and the panic message.
+type DeferredEqChecks = Arc<Mutex<Vec<(Value, Value, Arc<str>)>>>;
+
+/// The merge of a `:no-merge` function whose values are e-class ids. Two
+/// different ids for one key may name one class whose union a rebuild pass has
+/// not reached yet: in `(B x a)` and `(B x b)` with `shape-of` mapping each to
+/// `(S (Cons a Nil))` and `(S (Cons b Nil))`, a union of `a` and `b` collapses
+/// the two `B` rows one pass before the two `S` rows. So the conflict is kept,
+/// and [`EGraph::settle_deferred_eq`] panics only if the two ids are still two
+/// classes after the rebuild.
+#[derive(Clone)]
+struct DeferredAssertEq(Arc<str>, DeferredEqChecks);
+
+impl ExternalFunction for DeferredAssertEq {
+    fn invoke(&self, _state: &mut core_relations::ExecutionState, args: &[Value]) -> Option<Value> {
+        let [cur, new] = args else {
+            panic!("a deferred :no-merge check takes the kept and the dropped value");
+        };
+        self.1.lock().unwrap().push((*cur, *new, self.0.clone()));
+        Some(*cur)
+    }
+}
+
 /// An external function used to store a message when a panic occurs.
 //
 // TODO: once we have parallelism wired in, we'll want to replace this with a
@@ -1792,6 +1875,13 @@ impl EGraph {
                 let panic = Panic(message, self.panic_message.clone());
                 self.db.add_external_function(Box::new(panic))
             })
+    }
+
+    /// Create the `ExternalFunction` that records a `:no-merge` conflict on an
+    /// id-valued function for [`EGraph::settle_deferred_eq`].
+    fn new_deferred_assert_eq(&mut self, message: String) -> ExternalFunctionId {
+        let defer = DeferredAssertEq(message.into(), self.deferred_eq.clone());
+        self.db.add_external_function(Box::new(defer))
     }
 
     pub fn new_panic_lazy(

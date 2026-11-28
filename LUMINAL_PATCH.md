@@ -185,3 +185,17 @@ build, with `RuleSetBuilder::estimate_size`, which never under-counts, so a
 variant is skipped only when core-relations would have refused it. The ruleset
 built is unchanged. On the 3-layer DeepSeek V4.1 decode program ruleset
 building went 13.1 s -> 6.4 s (70M variant additions, 98% empty).
+
+A `:no-merge` function whose values are e-class ids holds a conflict until the
+rebuild has closed the union-find under congruence, and errors only if the two
+values are still two classes then (`DeferredAssertEq`,
+`EGraph::settle_deferred_eq`; checked after `rebuild` and on the no-union paths
+of `run_rules` and `flush_updates`). A rebuild pass canonicalizes every table
+against the union-find as the pass began, so a union can collapse two keys one
+pass before the values they map to. On the 3-layer DeepSeek V4.1 piece replayed
+at T=1, the pin collapse of two sequence symbols to 1 made two broadcast terms
+one class a pass before their shapes `[a, 128]` and `[b, 128]` were, and the
+eager check failed ("Illegal merge attempted for function shape-of") on two
+shapes that were equal once the rebuild finished. Functions with base-typed
+values keep the eager check. `tests/no_merge_settling.rs` covers both sides
+(first ported from luminal_trainium 6e702fd98).
